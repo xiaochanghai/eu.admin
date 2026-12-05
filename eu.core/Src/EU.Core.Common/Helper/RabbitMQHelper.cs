@@ -234,6 +234,12 @@ public class RabbitMQHelper
     /// </summary>
     /// <param name="queueName">队列名称</param>
     public static Task ConsumeMsgAsync(string queueName, Func<string, ConsumeAction> func, CancellationToken cancellationToken = default)
+        => ConsumeMsgAsync(queueName, message => Task.FromResult(func(message)), cancellationToken);
+
+    /// <summary>
+    /// 消费消息，等待异步业务回调完成后再确认消息；回调异常沿用重新入队策略。
+    /// </summary>
+    public static Task ConsumeMsgAsync(string queueName, Func<string, Task<ConsumeAction>> func, CancellationToken cancellationToken = default)
     {
         var consumer = new RabbitMQConsume();
         consumer.ReceiveMessageCallback += func;
@@ -359,7 +365,7 @@ public class RabbitMQHelper
 /// </summary>
 internal class RabbitMQConsume
 {
-    internal Func<string, ConsumeAction> ReceiveMessageCallback { get; set; } = _ => ConsumeAction.Retry;
+    internal Func<string, Task<ConsumeAction>> ReceiveMessageCallback { get; set; } = _ => Task.FromResult(ConsumeAction.Retry);
 
     /// <summary>
     /// 消费消息
@@ -404,7 +410,7 @@ internal class RabbitMQConsume
 
                             try
                             {
-                                consumeResult = ReceiveMessageCallback(message);
+                                consumeResult = await ReceiveMessageCallback(message).ConfigureAwait(false);
                             }
                             catch
                             {

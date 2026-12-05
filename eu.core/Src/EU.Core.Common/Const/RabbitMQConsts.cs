@@ -88,4 +88,9 @@ public class RabbitMQConsts
     /// 任务处理中心 -- TASK -- JOB
     /// </summary>
     public const string CLIENT_ID_TASK_MONITOR = "TASK-MONITOR";
+
+    /// <summary>
+    /// 阿里云OSSS上传
+    /// </summary>
+    public const string CLIENT_ID_ALIYUN_OSS_UPLOAD = "TASK-ALIYUN-OSS-UPLOAD";
 }

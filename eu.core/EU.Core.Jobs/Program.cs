@@ -38,8 +38,8 @@ class Program
 
         var schedulerCenter = sp.GetService<ISchedulerCenter>();
         // 任务处理中心
-        TaskCenter taskCenter = new TaskCenter(schedulerCenter);
-        await taskCenter.Start();
+        TaskCenter taskCenter = new TaskCenter(schedulerCenter, sp.GetRequiredService<IServiceScopeFactory>());
+        await taskCenter.Start(stoppingCts.Token);
 
         try
         {

@@ -21,4 +21,11 @@ namespace EU.Core.IServices;
 /// </summary>	
 public interface ISmAliyunOssUploadTaskServices : IBaseServices<SmAliyunOssUploadTask, SmAliyunOssUploadTaskDto, InsertSmAliyunOssUploadTaskInput, EditSmAliyunOssUploadTaskInput>
 {
+    /// <summary>创建任务并发送 RabbitMQ 消息，返回任务 ID；由 Jobs 异步上传。</summary>
+    /// <exception cref="OssTaskPublishException">任务已创建但消息投递未确认，异常包含可补发的 TaskId。</exception>
+    Task<Guid> CreateTaskAsync(CreateOssUploadTaskInput input, CancellationToken cancellationToken = default);
+
+    /// <summary>上传指定任务并回写来源字段。成功任务重复调用直接返回已有地址。</summary>
+    /// <remarks>旧版 OSS SDK 不支持取消正在进行的上传；取消在上传前及上传完成保存结果后检查。</remarks>
+    Task<string> UploadAsync(Guid taskId, CancellationToken cancellationToken = default);
 }
