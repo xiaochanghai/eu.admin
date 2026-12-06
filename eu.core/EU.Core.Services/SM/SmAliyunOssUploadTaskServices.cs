@@ -41,6 +41,7 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
 
         var path = ValidateFilePath(FileHelper.GetPhysicsPath() + input.LocalFilePath);
         var prefix = (input.ObjectKeyPrefix ?? "uploads").Replace('\\', '/').Trim('/');
+
         if (prefix.Split('/').Any(x => x is "." or "..") || prefix.Any(char.IsControl))
             throw new ArgumentException("OSS 目录前缀无效。");
 
@@ -94,7 +95,6 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
             throw new ArgumentException("任务 ID 不能为空。", nameof(taskId));
 
         cancellationToken.ThrowIfCancellationRequested();
-        EnsureNoTransaction();
 
         var task = await Db.Queryable<SmAliyunOssUploadTask>()
             .Where(x => x.ID == taskId && !x.IsDeleted && x.IsActive == true).FirstAsync()
@@ -109,6 +109,7 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
 
         ValidateSource(task);
         var url = string.IsNullOrEmpty(task.ResultOSSUrl) ? BuildResultUrl(task) : task.ResultOSSUrl;
+
         var now = DateTime.Now;
         var utcNow = DateTime.UtcNow;
         var claimed = await Db.Updateable<SmAliyunOssUploadTask>()
@@ -122,7 +123,7 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
                 CompletedTimeUtc = null,
                 LastError = null
             })
-            .Where(x => x.ID == taskId && !x.IsDeleted && x.IsActive == true
+            .Where(x => x.ID == taskId && !x.IsDeleted
                 && (x.Status == "Pending" || x.Status == "Failed" || x.Status == "RetryWaiting"))
             .ExecuteCommandAsync();
 
@@ -146,16 +147,43 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
                 stream.Position = 0;
 
                 await UploadAsync(task.BucketName, task.ObjectKey, path);
+
                 // 持久化上传结果，回写失败后的重试不再读取本地文件或重复上传。
                 var saved = await Db.Updateable<SmAliyunOssUploadTask>()
                     .SetColumns(x => x.ResultOSSUrl == url)
-                    .Where(x => x.ID == taskId && x.Status == "Uploading").ExecuteCommandAsync();
+                    .Where(x => x.ID == taskId && x.Status == "Uploading")
+                    .ExecuteCommandAsync();
 
                 if (saved != 1)
                     throw new InvalidOperationException("上传结果保存失败，任务状态已改变。");
             }
             cancellationToken.ThrowIfCancellationRequested();
-            await CompleteAsync(task, url);
+
+            if (task.SourceRecordId.HasValue && task.SourceTableName.IsNotEmptyOrNull() && task.SourceColumnName.IsNotEmptyOrNull())
+            {
+                var dt = new Dictionary<string, object>
+                {
+                    { "ID", task.SourceRecordId },
+                    { task.SourceColumnName, url }
+                };
+                await Db.Updateable(dt).AS(task.SourceTableName)
+                    .WhereColumns("ID").ExecuteCommandAsync();
+            }
+
+            var completed = await Db.Updateable<SmAliyunOssUploadTask>()
+                .SetColumns(x => new SmAliyunOssUploadTask
+                {
+                    Status = "Succeeded",
+                    ResultOSSUrl = url,
+                    CompletedTime = now,
+                    CompletedTimeUtc = utcNow,
+                    LastError = null
+                })
+                .Where(x => x.ID == task.ID && x.Status == "Uploading" && !x.IsDeleted)
+                .ExecuteCommandAsync();
+
+            if (completed != 1)
+                throw new InvalidOperationException("任务状态发生变化，业务回写已回滚。");
 
             return url;
         }
@@ -216,50 +244,6 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
         }
     }
 
-    private async Task CompleteAsync(SmAliyunOssUploadTask task, string url)
-    {
-        await Db.Ado.BeginTranAsync(IsolationLevel.ReadCommitted);
-        try
-        {
-            if (task.SourceRecordId.HasValue)
-            {
-                await LockSourceAsync(task);
-                // 创建和回写都锁同一业务行；在锁内选择最新任务，旧任务不能覆盖新任务。
-                var peers = await Db.Queryable<SmAliyunOssUploadTask>()
-                    .Where(x => x.SourceTableName == task.SourceTableName && x.SourceColumnName == task.SourceColumnName
-                        && x.SourceRecordId == task.SourceRecordId && !x.IsDeleted && x.IsActive == true
-                        && x.Status != "Cancelled")
-                    .Select(x => new SmAliyunOssUploadTask { ID = x.ID, CreatedTime = x.CreatedTime }).ToListAsync();
-
-                var latest = peers.OrderByDescending(x => x.CreatedTime).ThenByDescending(x => x.ID).FirstOrDefault();
-                if (latest?.ID != task.ID)
-                    throw new InvalidOperationException("该业务字段已有更新的上传任务，本任务不再回写。");
-
-                await Db.Ado.ExecuteCommandAsync(
-                    $"UPDATE {Quote(task.SourceTableName)} SET {Quote(task.SourceColumnName)}=@url WHERE {SourceWhere(task)}",
-                    SourceParameters(task).Append(new SugarParameter("@url", url)).ToArray());
-            }
-            var now = DateTime.Now;
-            var utcNow = DateTime.UtcNow;
-
-            var completed = await Db.Updateable<SmAliyunOssUploadTask>()
-                .SetColumns(x => new SmAliyunOssUploadTask
-                { Status = "Succeeded", ResultOSSUrl = url, CompletedTime = now, CompletedTimeUtc = utcNow, LastError = null })
-                .Where(x => x.ID == task.ID && x.Status == "Uploading" && !x.IsDeleted && x.IsActive == true)
-                .ExecuteCommandAsync();
-
-            if (completed != 1)
-                throw new InvalidOperationException("任务状态发生变化，业务回写已回滚。");
-
-            await Db.Ado.CommitTranAsync();
-        }
-        catch
-        {
-            await Db.Ado.RollbackTranAsync();
-            throw;
-        }
-    }
-
     private void EnsureNoTransaction()
     {
         if (Db.Ado.Transaction != null)
@@ -293,6 +277,8 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
             throw new ArgumentException("必须提供本地文件的绝对路径。");
         //var root = Path.GetFullPath(RequiredSetting("LocalRoot"));
         var path = Path.GetFullPath(value);
+        if (Directory.Exists(path))
+            throw new ArgumentException("上传路径指向目录，必须提供包含文件名的完整文件路径。", nameof(value));
         //var relative = Path.GetRelativePath(root, path);
         //if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar)
         //    || Path.IsPathRooted(relative) || path.Length > 512)
@@ -330,32 +316,5 @@ public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask,
         var url = baseUrl + "/" + string.Join("/", task.ObjectKey.Split('/').Select(Uri.EscapeDataString));
         if (url.Length > 256) throw new ArgumentException("结果地址超过 ResultOSSUrl 的 256 字符限制，请缩短 OSS 目录前缀。");
         return url;
-    }
-
-    private string Quote(string name) => Db.CurrentConnectionConfig.DbType switch
-    {
-        SqlSugar.DbType.MySql => "`" + name + "`",
-        SqlSugar.DbType.SqlServer => "[" + name + "]",
-        _ => throw new NotSupportedException("业务回写当前支持 MySQL 和 SQL Server。")
-    };
-
-    private string SourceWhere(SmAliyunOssUploadTask task) => $"{Quote("ID")}=@sourceId AND {Quote("IsDeleted")}=@deleted"
-        + $" AND {Quote("IsActive")}=@active"
-        + (task.CompanyId.HasValue ? $" AND {Quote("CompanyId")}=@company" : $" AND {Quote("CompanyId")} IS NULL")
-        + (task.GroupId.HasValue ? $" AND {Quote("GroupId")}=@group" : $" AND {Quote("GroupId")} IS NULL");
-
-    private static SugarParameter[] SourceParameters(SmAliyunOssUploadTask task) =>
-    [new("@sourceId", task.SourceRecordId), new("@deleted", false), new("@active", true),
-        new("@company", task.CompanyId), new("@group", task.GroupId)];
-
-    private async Task LockSourceAsync(SmAliyunOssUploadTask task)
-    {
-        // 即使值相同，UPDATE 仍会取得行写锁。不能用受影响行数判不存在：MySQL 可返回 0。
-        await Db.Ado.ExecuteCommandAsync(
-            $"UPDATE {Quote(task.SourceTableName)} SET {Quote(task.SourceColumnName)}={Quote(task.SourceColumnName)} WHERE {SourceWhere(task)}",
-            SourceParameters(task));
-        var count = await Db.Ado.GetIntAsync($"SELECT COUNT(*) FROM {Quote(task.SourceTableName)} WHERE {SourceWhere(task)}",
-            SourceParameters(task));
-        if (count != 1) throw new InvalidOperationException("来源记录不存在、已禁用或不属于当前公司/集团。");
     }
 }
