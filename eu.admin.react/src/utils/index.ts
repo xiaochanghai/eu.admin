@@ -193,16 +193,29 @@ export function blockDebugger() {
 }
 /**
  * @description 下载文件
- * @param {string} fileId - 文件ID
+ * @param {string} fileId - 文件ID或完整的 HTTP/HTTPS 下载地址
  * @param {string} fileName - 文件名
  */
 export function downloadFile(fileId: any, fileName: any) {
-  let baseURL = import.meta.env.VITE_API_URL as string;
-  const url = (baseURL == "/" ? "" : baseURL) + `/api/File/Download/${fileId}`;
+  const value = String(fileId ?? "").trim();
+  if (!value) return;
+  let isDownloadUrl = false;
+  try {
+    const parsed = new URL(value);
+    isDownloadUrl = parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    // 普通文件 ID 继续使用原下载接口。
+  }
+  const baseURL = import.meta.env.VITE_API_URL as string;
+  const url = isDownloadUrl ? value : (baseURL == "/" ? "" : baseURL) + `/api/File/Download/${value}`;
   const link = document.createElement("a");
   link.style.display = "none";
   link.href = url;
   link.setAttribute("download", fileName);
+  if (isDownloadUrl) {
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  }
 
   document.body.appendChild(link);
   link.click();
