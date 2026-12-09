@@ -808,7 +808,7 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
     #endregion
 
     #region 阿里云OSS上传
-    public const long DefaultMaxSize = 100 * 1024 * 1024;
+    public const long DefaultMaxSize = 200 * 1024 * 1024;
 
     public static string ValidatePath(string path)
     {
@@ -917,15 +917,6 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         ? App.User.ID.Value : throw new UnauthorizedAccessException("请先登录。");
 
 
-    private string OssUploadHost()
-    {
-        var region = OssSetting("Region");
-        var bucket = OssSetting("BucketName");
-        if (!Regex.IsMatch(region, "^[a-z0-9-]+$")
-            || !Regex.IsMatch(bucket, "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"))
-            throw new InvalidOperationException("OSS 区域或 Bucket 配置无效。");
-        return $"https://{bucket}.oss-{region}.aliyuncs.com";
-    }
 
 
     public OssFileUploadReceipt ReadOssTicket(string ticket)
@@ -1009,8 +1000,12 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
     }
     private async Task VerifyOssObjectAsync(string key, string extension, long size, CancellationToken cancellationToken)
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        cancellationToken = timeout.Token;
         // 只读取最多 32 字节；不把整个文件转发到 WebAPI，也不把签名 URL 写入日志。
-        var client = new OssClient(OssUploadHost(), OssSetting("AccessKeyId"), OssSetting("AccessKeySecret"), new ClientConfiguration
+        var endpoint = GetOssVerificationEndpoint(OssSetting("OutEndpoint"));
+        var client = new OssClient(endpoint, OssSetting("AccessKeyId"), OssSetting("AccessKeySecret"), new ClientConfiguration
         {
             SignatureVersion = SignatureVersion.V4,
             IsCname = true
@@ -1023,6 +1018,7 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
 
         using var response = await _ossHttp.CreateClient("OssVerification")
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        await ThrowOssVerificationErrorAsync(response, cancellationToken);
         ValidateOssObjectResponse(response, extension, size);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -1031,6 +1027,49 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
 
         if (OssContentType(extension) != "application/octet-stream" && !MatchesOssHeader(extension, prefix))
             throw new InvalidOperationException("文件内容与扩展名不匹配。");
+    }
+
+    public static string GetOssVerificationEndpoint(string outEndpoint)
+    {
+        // 所有文件的读取校验统一使用已绑定 Bucket 的自定义域名，上传仍使用 OSS 公网域名。
+        if (!Uri.TryCreate(outEndpoint?.Trim(), UriKind.Absolute, out var uri) || uri.Scheme != "https"
+            || uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0
+            || uri.UserInfo.Length != 0 || !uri.IsDefaultPort
+            || uri.Host.EndsWith(".aliyuncs.com", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("OSS 读取校验需要将 AliyunOss:OutEndpoint 配置为已绑定当前 Bucket 的 HTTPS 自定义域名，不能包含子路径、查询参数或使用默认 OSS 域名。");
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
+    public static async Task ThrowOssVerificationErrorAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if ((int)response.StatusCode < 400) return;
+        // 有界读取错误 XML；只提取安全的 Code/EC，不回显 Message、签名、Key 或原始正文。
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        var buffer = new byte[8192];
+        var count = 0;
+        while (count < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(count), cancellationToken);
+            if (read == 0) break;
+            count += read;
+        }
+        string code = "unknown", ec = "unknown";
+        try
+        {
+            using var reader = System.Xml.XmlReader.Create(new StringReader(Encoding.UTF8.GetString(buffer, 0, count)),
+                new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 8192 });
+            var error = System.Xml.Linq.XDocument.Load(reader).Root;
+            static string SafeValue(string value) => value != null && Regex.IsMatch(value, @"\A[A-Za-z0-9_-]{1,128}\z") ? value : "unknown";
+            code = SafeValue(error?.Element("Code")?.Value);
+            ec = SafeValue(error?.Element("EC")?.Value);
+        }
+        catch (System.Xml.XmlException) { /* 非 XML 或截断的错误正文不影响 HTTP 错误诊断。 */ }
+        var requestId = response.Headers.TryGetValues("x-oss-request-id", out var values)
+            ? string.Concat(values.FirstOrDefault()?.Where(char.IsLetterOrDigit).Take(128) ?? []) : "unknown";
+        var hint = code == "ApkDownloadForbidden"
+            ? "APK/IPA 下载被 OSS 域名策略拒绝，请确认 OutEndpoint 是已绑定当前 Bucket 的自定义域名。"
+            : "请根据 OSS Code、EC 和 RequestId 检查域名绑定、权限及签名配置。";
+        throw new InvalidOperationException($"OSS 校验失败：{hint}（HTTP {(int)response.StatusCode}，Code={code}，EC={ec}，RequestId={requestId}）。");
     }
 
     public static void ValidateOssObjectResponse(HttpResponseMessage response, string extension, long size)
