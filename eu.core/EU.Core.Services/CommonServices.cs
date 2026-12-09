@@ -975,7 +975,7 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
             FileName = name,
             FileExt = receipt.Extension.TrimStart('.'),
             Length = receipt.Size,
-            Path = "oss://" + receipt.Bucket + "/" + prefix,
+            Path = "/" + prefix,
             ImageType = "OSS_UPLOAD",
             CreatedBy = receipt.User,
             CompanyId = App.User.CompanyId,
@@ -1065,5 +1065,39 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         ".mp4" => bytes.Length >= 12 && bytes.Slice(4, 4).SequenceEqual("ftyp"u8),
         _ => false
     };
+
+    public async Task<string> GetDownloadUrlAsync(FileAttachment attachment, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(attachment);
+        var owner = OssOwner();
+        var bucketPrefix = "oss://" + OssSetting("BucketName") + "/";
+        if (attachment.ID == Guid.Empty || attachment.IsDeleted || attachment.IsActive != true
+            || attachment.ImageType != "OSS_UPLOAD" || attachment.CreatedBy != owner
+            || attachment.CompanyId != App.User.CompanyId || attachment.GroupId != App.User.GroupId
+            || attachment.Path == null || !attachment.Path.StartsWith(bucketPrefix, StringComparison.Ordinal)
+            || !attachment.Path.EndsWith('/') || attachment.Length is null or <= 0)
+            throw new UnauthorizedAccessException("OSS 附件无效或无权访问。");
+
+        var objectPath = ValidatePath(attachment.Path[bucketPrefix.Length..]);
+        var extension = ValidateOssUploadInput(new OssUploadSignInput
+        {
+            FileName = attachment.FileName,
+            Size = attachment.Length.Value,
+            ObjectPath = objectPath
+        });
+        if (attachment.Path != bucketPrefix + objectPath + "/"
+            || attachment.FileName != attachment.ID.ToString("N") + extension
+            || attachment.FileExt != extension.TrimStart('.'))
+            throw new UnauthorizedAccessException("OSS 附件路径或文件信息无效。");
+
+        var root = OssSetting("OutEndpoint").TrimEnd('/');
+        if (!Uri.TryCreate(root, UriKind.Absolute, out var uri) || uri.Scheme != "https"
+            || uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
+            throw new InvalidOperationException("OSS 下载域名必须是无查询参数的 HTTPS 地址。");
+
+        var key = objectPath + "/" + attachment.FileName;
+        await VerifyOssObjectAsync(key, extension, attachment.Length.Value, cancellationToken);
+        return root + "/" + key;
+    }
     #endregion
 }

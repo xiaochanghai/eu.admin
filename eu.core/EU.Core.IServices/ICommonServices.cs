@@ -60,4 +60,7 @@ public interface ICommonServices : IBaseServices<SmModules, SmModulesDto, Insert
     OssUploadGrant CreateGrant(OssUploadSignInput input);
     Task<Guid> CompleteAsync(string ticket, CancellationToken cancellationToken);
 
+    /// <summary>校验已确认的通用 OSS 附件及对象，返回公开下载地址。</summary>
+    Task<string> GetDownloadUrlAsync(FileAttachment attachment, CancellationToken cancellationToken);
+
 }
