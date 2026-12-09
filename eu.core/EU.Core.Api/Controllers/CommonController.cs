@@ -1,5 +1,6 @@
 ﻿using EU.Core.Common.Const;
 using EU.Core.Common.Seed;
+using EU.Core.Model.ViewModels.Extend;
 using EU.Core.Tasks;
 
 namespace EU.Core.Controllers;
@@ -185,6 +186,23 @@ public class CommonController : Controller
     }
     #endregion
 
+    #region 获取阿里云通用 OSS 直传签名
+    /// <summary>
+    /// 获取通用 OSS 直传签名。ObjectPath 为 files/ 下的业务目录。
+    /// </summary>
+    /// <param name="input"></param> 
+    /// <returns></returns>
+    [HttpPost("AliyunOSSCreateGrant")]
+    public ServiceResult<OssUploadGrant> CreateGrant([FromBody] OssUploadSignInput input)
+        => ServiceResult<OssUploadGrant>.OprateSuccess(_service.CreateGrant(input));
+
+    /// <summary>确认 OSS 上传并返回附件 ID。</summary>
+    [HttpPost("AliyunOSSComplete")]
+    public async Task<ServiceResult<Guid>> Complete([FromBody] OssUploadCompleteInput input,
+        CancellationToken cancellationToken)
+        => ServiceResult<Guid>.OprateSuccess(await _service.CompleteAsync(input.Ticket, cancellationToken));
+    #endregion
+
     #region 测试
     [HttpGet("InitLanguage"), AllowAnonymous]
     public async Task<ServiceResult> InitLanguage()
@@ -305,7 +323,7 @@ public class CommonController : Controller
     }
     #endregion
 
-
+     
 
 
     #region 测试

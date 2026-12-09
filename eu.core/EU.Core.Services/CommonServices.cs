@@ -14,6 +14,15 @@
 *│　版权所有：SahHsiao                                │
 *└──────────────────────────────────┘
 */
+using Aliyun.OSS;
+using Aliyun.OSS.Common;
+using Microsoft.AspNetCore.DataProtection;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
 namespace EU.Core.Services;
 
 /// <summary>
@@ -30,15 +39,19 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
     #endregion
 
     private readonly IBaseRepository<SmModules> _dal;
+    private readonly IDataProtectionProvider _protection;
+    private readonly IHttpClientFactory _ossHttp;
 
     /// <summary>
     /// 构造函数
     /// </summary>
     /// <param name="dal">数据访问层仓储</param>
-    public CommonServices(IBaseRepository<SmModules> dal)
+    public CommonServices(IBaseRepository<SmModules> dal, IDataProtectionProvider protection, IHttpClientFactory ossHttp = null)
     {
         _dal = dal;
         BaseDal = dal;
+        _protection = protection;
+        _ossHttp = ossHttp;
     }
 
     #region 自定义列模块数据返回
@@ -792,5 +805,265 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         return $"{sql} AND {companyColumn} IN ('{joinKeys}')";
     }
 
+    #endregion
+
+    #region 阿里云OSS上传
+    public const long DefaultMaxSize = 100 * 1024 * 1024;
+
+    public static string ValidatePath(string path)
+    {
+        // 禁止 URL、绝对路径、转义字符、空段和点段。保留 files 命名空间，不允许客户端指定完整对象名。
+        if (string.IsNullOrWhiteSpace(path) || path.Length > 200
+            || !Regex.IsMatch(path, @"\Afiles/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+/?\z"))
+            throw new ArgumentException("ObjectPath 必须是 files/ 下的相对目录，仅支持字母、数字、下划线和连字符。");
+        return path.TrimEnd('/');
+    }
+
+    public OssUploadGrant CreateGrant(OssUploadSignInput input)
+    {
+
+        var owner = OssOwner();
+        var extension = ValidateOssUploadInput(input);
+        var path = ValidatePath(input.ObjectPath);
+
+        var bucket = AppSettings.app(["AliyunOss", "BucketName"]);
+        var region = AppSettings.app(["AliyunOss", "Region"]);
+        if (!Regex.IsMatch(region, @"\A[a-z0-9-]+\z") || !Regex.IsMatch(bucket, @"\A[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\z"))
+            throw new InvalidOperationException("OSS 区域或 Bucket 配置无效。");
+
+        var now = DateTimeOffset.UtcNow;
+        var receipt = new OssFileUploadReceipt(Guid.NewGuid(), owner, input.FileName, extension, input.Size, bucket, now.AddHours(1), path);
+        var key = path + "/" + receipt.Id.ToString("N") + extension;
+
+        var contentType = OssContentType(extension);
+        return new OssUploadGrant
+        {
+            FileId = receipt.Id,
+            ObjectKey = key,
+            UploadUrl = $"https://{bucket}.oss-{region}.aliyuncs.com",
+            Fields = BuildFields(bucket, region, AppSettings.app(["AliyunOss", "AccessKeyId"]), AppSettings.app(["AliyunOss", "AccessKeySecret"]), key, contentType, input.Size, now),
+            Ticket = _protection.CreateProtector("OssDirectUpload.v1").Protect(JsonSerializer.Serialize(receipt))
+        };
+    }
+
+    public static Dictionary<string, string> BuildFields(string bucket, string region, string accessId, string secret,
+        string key, string contentType, long size, DateTimeOffset now)
+    {
+        var date = now.UtcDateTime.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+        var fields = new Dictionary<string, string>
+        {
+            ["key"] = key,
+            ["success_action_status"] = "200",
+            ["x-oss-content-type"] = contentType,
+            ["x-oss-forbid-overwrite"] = "true",
+            ["x-oss-object-acl"] = "default",
+            ["x-oss-signature-version"] = "OSS4-HMAC-SHA256",
+            ["x-oss-credential"] = $"{accessId}/{date}/{region}/oss/aliyun_v4_request",
+            ["x-oss-date"] = now.UtcDateTime.ToString("yyyyMMddTHHmmssZ", System.Globalization.CultureInfo.InvariantCulture)
+        };
+        var conditions = fields.Select(x => (object)new Dictionary<string, string> { [x.Key] = x.Value }).ToList();
+        conditions.Add(new Dictionary<string, string> { ["bucket"] = bucket });
+        conditions.Add(new object[] { "content-length-range", size, size });
+
+        var policy = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        { expiration = now.AddMinutes(15).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"), conditions })));
+
+        static byte[] Hmac(byte[] k, string value) => HMACSHA256.HashData(k, Encoding.UTF8.GetBytes(value));
+        var signingKey = Hmac(Hmac(Hmac(Hmac(Encoding.UTF8.GetBytes("aliyun_v4" + secret), date), region), "oss"), "aliyun_v4_request");
+        fields["policy"] = policy;
+        fields["x-oss-signature"] = Convert.ToHexString(Hmac(signingKey, policy)).ToLowerInvariant();
+        return fields;
+    }
+    private static string OssSetting(string key)
+    {
+        var value = AppSettings.app("AliyunOss", key);
+        return !string.IsNullOrWhiteSpace(value) ? value.Trim()
+            : throw new InvalidOperationException("缺少 AliyunOss:" + key + " 配置。");
+    }
+    public static string OssContentType(string extension) => extension switch
+    {
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".gif" => "image/gif",
+        ".mp4" => "video/mp4",
+        _ => "application/octet-stream"
+    };
+
+    public static string ValidateOssUploadInput(OssUploadSignInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        var path = ValidatePath(input.ObjectPath);
+
+        var uploadMaxBytes = AppSettings.app(["AliyunOss", "UploadMaxBytes"]);
+        var maxSize = uploadMaxBytes.IsNotEmptyOrNull() ? uploadMaxBytes.ObjToLong() : DefaultMaxSize;
+        if (maxSize <= 0)
+            throw new InvalidOperationException("UploadMaxBytes 必须大于零。");
+
+        if (input.Size <= 0 || input.Size > maxSize)
+            throw new ArgumentException("文件大小超过直传限制或为空。");
+
+        if (string.IsNullOrWhiteSpace(input.FileName) || input.FileName.Length > 200
+            || input.FileName.IndexOfAny(['/', '\\']) >= 0 || input.FileName.Any(char.IsControl))
+            throw new ArgumentException("文件名无效。");
+
+        var extension = Path.GetExtension(input.FileName).ToLowerInvariant();
+        if (extension.Length > 11 || (extension.Length > 0 && !Regex.IsMatch(extension, @"\A\.[a-z0-9]+\z")))
+            throw new ArgumentException("文件扩展名无效。");
+
+        return extension;
+    }
+
+    private Guid OssOwner() => App.User?.IsAuthenticated() == true && App.User.ID.HasValue
+        ? App.User.ID.Value : throw new UnauthorizedAccessException("请先登录。");
+
+
+    private string OssUploadHost()
+    {
+        var region = OssSetting("Region");
+        var bucket = OssSetting("BucketName");
+        if (!Regex.IsMatch(region, "^[a-z0-9-]+$")
+            || !Regex.IsMatch(bucket, "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$"))
+            throw new InvalidOperationException("OSS 区域或 Bucket 配置无效。");
+        return $"https://{bucket}.oss-{region}.aliyuncs.com";
+    }
+
+
+    public OssFileUploadReceipt ReadOssTicket(string ticket)
+    {
+        var owner = OssOwner();
+        if (string.IsNullOrEmpty(ticket) || ticket.Length > 8192)
+            throw new ArgumentException("上传回执无效。");
+
+        OssFileUploadReceipt receipt;
+        try
+        {
+            receipt = JsonSerializer.Deserialize<OssFileUploadReceipt>(_protection.CreateProtector("OssDirectUpload.v1").Unprotect(ticket));
+        }
+        catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException)
+        {
+            throw new ArgumentException("上传回执无效或已失效。");
+        }
+        if (receipt == null || receipt.User != owner || receipt.Expires <= DateTimeOffset.UtcNow
+            || receipt.Bucket != OssSetting("BucketName"))
+            throw new UnauthorizedAccessException("上传回执已过期或不属于当前用户。");
+
+        var extension = ValidateOssUploadInput(new OssUploadSignInput { FileName = receipt.FileName, Size = receipt.Size, ObjectPath = receipt.ObjectPath });
+        if (extension != receipt.Extension || receipt.Id == Guid.Empty)
+            throw new ArgumentException("上传回执中的文件信息无效。");
+        return receipt;
+    }
+
+    public async Task<Guid> CompleteAsync(string ticket, CancellationToken cancellationToken)
+    {
+        var receipt = ReadOssTicket(ticket);
+        var prefix = ValidatePath(receipt.ObjectPath) + "/";
+
+        var name = receipt.Id.ToString("N") + receipt.Extension;
+        await VerifyOssObjectAsync(prefix + name, receipt.Extension, receipt.Size, cancellationToken);
+
+        var existing = await Db.Queryable<FileAttachment>().Where(x => x.ID == receipt.Id).FirstAsync();
+        if (existing != null)
+        {
+            ValidateOssAttachment(existing, receipt);
+            return existing.ID;
+        }
+
+        var row = new FileAttachment
+        {
+            ID = receipt.Id,
+            OriginalFileName = receipt.FileName,
+            FileName = name,
+            FileExt = receipt.Extension.TrimStart('.'),
+            Length = receipt.Size,
+            Path = "oss://" + receipt.Bucket + "/" + prefix,
+            ImageType = "OSS_UPLOAD",
+            CreatedBy = receipt.User,
+            CompanyId = App.User.CompanyId,
+            GroupId = App.User.GroupId,
+            IsDeleted = false,
+            IsActive = true
+        };
+        try
+        {
+            await Db.Insertable(row).ExecuteCommandAsync();
+        }
+        catch
+        {
+            // 同一回执并发确认时仅允许复用完全相同的附件记录。
+            existing = await Db.Queryable<FileAttachment>().Where(x => x.ID == receipt.Id).FirstAsync();
+            if (existing == null)
+                throw;
+            ValidateOssAttachment(existing, receipt);
+        }
+        return receipt.Id;
+    }
+
+    private void ValidateOssAttachment(FileAttachment row, OssFileUploadReceipt receipt)
+    {
+        var expectedPath = "oss://" + receipt.Bucket + "/" + ValidatePath(receipt.ObjectPath) + "/";
+        if (row.ID != receipt.Id || row.IsDeleted || row.IsActive != true || row.ImageType != "OSS_UPLOAD"
+            || row.CreatedBy != OssOwner() || row.CompanyId != App.User.CompanyId || row.GroupId != App.User.GroupId
+            || row.Path != expectedPath || row.FileName != receipt.Id.ToString("N") + receipt.Extension
+            || row.FileExt != receipt.Extension.TrimStart('.') || row.Length != receipt.Size)
+            throw new UnauthorizedAccessException("OSS 附件无效或无权访问。");
+    }
+    private async Task VerifyOssObjectAsync(string key, string extension, long size, CancellationToken cancellationToken)
+    {
+        // 只读取最多 32 字节；不把整个文件转发到 WebAPI，也不把签名 URL 写入日志。
+        var client = new OssClient(OssUploadHost(), OssSetting("AccessKeyId"), OssSetting("AccessKeySecret"), new ClientConfiguration
+        {
+            SignatureVersion = SignatureVersion.V4,
+            IsCname = true
+        });
+        client.SetRegion(OssSetting("Region"));
+
+        var signed = client.GeneratePresignedUri(OssSetting("BucketName"), key, DateTime.UtcNow.AddMinutes(1), SignHttpMethod.Get);
+        using var request = new HttpRequestMessage(HttpMethod.Get, signed);
+        request.Headers.Range = new RangeHeaderValue(0, Math.Min(size, 32) - 1);
+
+        using var response = await _ossHttp.CreateClient("OssVerification")
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        ValidateOssObjectResponse(response, extension, size);
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        var prefix = new byte[Math.Min(size, 32)];
+        await stream.ReadExactlyAsync(prefix, cancellationToken);
+
+        if (OssContentType(extension) != "application/octet-stream" && !MatchesOssHeader(extension, prefix))
+            throw new InvalidOperationException("文件内容与扩展名不匹配。");
+    }
+
+    public static void ValidateOssObjectResponse(HttpResponseMessage response, string extension, long size)
+    {
+        // 只输出诊断所需的响应元数据，不输出签名 URL、回执、凭据或 OSS 原始错误正文。
+        var requestId = response.Headers.TryGetValues("x-oss-request-id", out var values)
+            ? string.Concat(values.FirstOrDefault()?.Where(char.IsLetterOrDigit).Take(128) ?? []) : "unknown";
+        var context = $"HTTP {(int)response.StatusCode}，RequestId={requestId}";
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new InvalidOperationException($"OSS 校验失败：对象不存在，请核对上传 ObjectKey 与确认路径（{context}）。");
+
+        if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+            throw new InvalidOperationException($"OSS 校验失败：读取被拒绝，请检查 GetObject 权限、签名配置及服务器时间（{context}）。");
+
+        if (response.StatusCode != HttpStatusCode.PartialContent)
+            throw new InvalidOperationException($"OSS 校验失败：预期 Range 响应 HTTP 206（{context}）。");
+
+        var actualSize = response.Content.Headers.ContentRange?.Length;
+        if (actualSize != size)
+            throw new InvalidOperationException($"OSS 校验失败：大小不匹配，预期 {size} 字节，实际 {actualSize?.ToString() ?? "未返回"}（{context}）。");
+
+        var actualType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.Equals(actualType, OssContentType(extension), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"OSS 校验失败：类型不匹配，预期 {OssContentType(extension)}，实际 {actualType ?? "未返回"}（{context}）。");
+    }
+
+    public static bool MatchesOssHeader(string ext, ReadOnlySpan<byte> bytes) => ext switch
+    {
+        ".jpg" or ".jpeg" => bytes.StartsWith(new byte[] { 0xff, 0xd8, 0xff }),
+        ".png" => bytes.StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }),
+        ".gif" => bytes.StartsWith("GIF87a"u8) || bytes.StartsWith("GIF89a"u8),
+        ".mp4" => bytes.Length >= 12 && bytes.Slice(4, 4).SequenceEqual("ftyp"u8),
+        _ => false
+    };
     #endregion
 }

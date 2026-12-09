@@ -1,4 +1,5 @@
 ﻿using EU.Core.Common;
+using EU.Core.Model.ViewModels.Extend;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EU.Core.IServices;
@@ -55,5 +56,8 @@ public interface ICommonServices : IBaseServices<SmModules, SmModulesDto, Insert
     /// <param name="templateId">模板ID</param>
     /// <returns></returns>
     Task<ServiceResult<ImportExcelResult>> QueryImportExcelResultAsync(Guid importDataId, Guid templateId);
+
+    OssUploadGrant CreateGrant(OssUploadSignInput input);
+    Task<Guid> CompleteAsync(string ticket, CancellationToken cancellationToken);
 
 }
