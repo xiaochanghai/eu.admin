@@ -2,6 +2,7 @@
 using EU.Core.Common.Enums;
 using EU.Core.Common.Extensions;
 using EU.Core.Common.Https;
+using EU.Core.Common.LogHelper;
 using EU.Core.Common.Module;
 using EU.Core.Model;
 using EU.Core.Model.Entity;
@@ -1033,30 +1034,38 @@ public static class Utility
             #endregion
 
             if (ipAddress.IsNotEmptyOrNull())
-                ipAddress = ipAddress.Replace("::ffff:", null);
+                ipAddress = ipAddress.Replace("::ffff:", null).Replace("::1", null);
 
-            DbInsert di = new("SmEntryLog");
+            var log = new SmEntryLog
+            {
+                LoginUserId = userId,
+                IpAddress = ipAddress,
+                //IpAddressName1 = countryName,
+                //IpAddressName2 = cityName,
+                LoginDate = GetSysDate(),
+                LoginClass = loginClass,
+                OSName = os,
+                ClientType = clientType,
+                Remark = remark
+            };
+
             if (ipAddress.IsNotEmptyOrNull() && ipAddress != "127.0.0.1")
             {
-                var request = new RequestUtility();
-                var result = await request.Get<IPLocation>("https://ip9.com.cn/get?ip=" + ipAddress);
-
-                if (result.Success)
+                try
                 {
-                    di.Values("IpAddressName1", result.Data.data.country + result.Data.data.prov + result.Data.data.city);
+                    var request = new RequestUtility();
+                    var result = await request.Get<IPLocation>("https://ip9.com.cn/get?ip=" + ipAddress);
+                    if (result.Success)
+                    {
+                        log.IpAddressName1 = result.Data.data.country + result.Data.data.prov + result.Data.data.city;
+                    }
+                }
+                catch (Exception E)
+                {
+                    Logger.WriteLog($"[RecordEntryLog]: {E.Message}");
                 }
             }
 
-            var log = new SmEntryLog();
-            log.LoginUserId = userId;
-            log.IpAddress = ipAddress;
-            log.IpAddressName1 = countryName;
-            log.IpAddressName2 = cityName;
-            log.LoginDate = GetSysDate();
-            log.LoginClass = loginClass;
-            log.OSName = os;
-            log.ClientType = clientType;
-            log.Remark = remark;
             await Db.Insertable(log).ExecuteCommandAsync();
 
             await Db.Updateable<SmUsers>()
@@ -1069,7 +1078,7 @@ public static class Utility
             throw;
         }
     }
-    #endregion  
+    #endregion
 
     #region 去除后面多余的零
     /// <summary>
