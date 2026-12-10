@@ -1,7 +1,6 @@
-﻿using System.Diagnostics;
-using System.Text;
-using System.Web;
-using Consul.Filtering;
+﻿using Consul.Filtering;
+using EU.Core.AuthHelper;
+using EU.Core.AuthHelper.OverWrite;
 using EU.Core.Common;
 using EU.Core.Common.Helper;
 using EU.Core.Common.HttpContextUser;
@@ -10,6 +9,10 @@ using EU.Core.Model;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
+using System.IdentityModel.Tokens.Jwt;
+using System.Text;
+using System.Web;
 
 namespace EU.Core.Extensions.Middlewares;
 
@@ -53,27 +56,40 @@ public class RecordAccessLogsMiddleware
             // 过滤，只有接口
             if (api.ToLower().Contains("api") && !ignoreApis.Contains(api))
             {
-                _stopwatch.Restart();
-                var userAccessModel = new UserAccessModel();
 
                 HttpRequest request = context.Request;
+                var userAccessModel = new UserAccessModel();
+                try
+                {
+                    var jwtHandler = new JwtSecurityTokenHandler();
+                    var token = request.Headers["Authorization"].ToString().Replace("Bearer ", "");
+                    if (token.IsNotEmptyOrNull() && jwtHandler.CanReadToken(token))
+                    {
+                        var jwtToken = jwtHandler.ReadJwtToken(token);
+                        //jwtToken.Claims.Where(x => x.Type == "jti").FirstOrDefault();
+                        userAccessModel.User = jwtToken.Claims.Where(x => x.Type == "jti").Select(x => x.Value).FirstOrDefault();
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                _stopwatch.Restart();
+
+
 
                 userAccessModel.API = api;
-                userAccessModel.User = _user.Name;
                 userAccessModel.IP = IpLogMiddleware.GetClientIP(context);
                 userAccessModel.BeginTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                 userAccessModel.RequestMethod = request.Method;
                 userAccessModel.Agent = request.Headers["User-Agent"].ObjToString();
                 userAccessModel.Filter = request.Headers["filter"].ObjToString();
 
-
                 // 获取请求body内容
                 if (request.Method.ToLower().Equals("post") || request.Method.ToLower().Equals("put"))
                 {
                     if (IsMultipartRequest(request))
-                    {
                         userAccessModel.RequestData = "[multipart/form-data skipped]";
-                    }
                     else
                     {
                         // 启用倒带功能，就可以让 Request.Body 可以再次读取
@@ -104,8 +120,7 @@ public class RecordAccessLogsMiddleware
                     Parallel.For(0, 1, e =>
                     {
                         //LogLock.OutSql2Log("RecordAccessLogs", new string[] { requestInfo + "," }, false);
-                        LogLock.OutLogAOP("RecordAccessLogs", context.TraceIdentifier,
-                            new string[] { userAccessModel.GetType().ToString(), requestInfo }, false);
+                        LogLock.OutLogAOP("RecordAccessLogs", context.TraceIdentifier, [userAccessModel.GetType().ToString(), requestInfo], false);
                     });
                     //var logFileName = FileHelper.GetAvailableFileNameWithPrefixOrderSize(_environment.ContentRootPath, "RecordAccessLogs");
                     //SerilogServer.WriteLog(logFileName, new string[] { requestInfo + "," }, false);

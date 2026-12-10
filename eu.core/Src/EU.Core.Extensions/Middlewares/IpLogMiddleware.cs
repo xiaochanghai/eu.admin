@@ -129,9 +129,13 @@ public class IpLogMiddleware
     public static string GetClientIP(HttpContext context)
     {
         var ip = context.Request.Headers["X-Forwarded-For"].ObjToString();
-        if (string.IsNullOrEmpty(ip))
-        {
+        if (ip.IsNullOrEmpty())
             ip = context.Connection.RemoteIpAddress.ObjToString();
+
+        if (ip.IsNotEmptyOrNull())
+        {
+            ip = ip == "::1" ? "localhost" : ip;
+            ip = ip.Replace("::ffff:", "");
         }
 
         return ip;

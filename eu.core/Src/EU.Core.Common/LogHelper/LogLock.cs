@@ -211,7 +211,7 @@ public class LogLock : IDisposable
     {
         try
         {
-            var ip = HttpContextExtension.GetUserIp(App.HttpContext);
+            //var ip = HttpContextExtension.GetUserIp(App.HttpContext);
             var requestInfo = JsonHelper.JsonToObj<UserAccessModel>(logContent);
 
             if (requestInfo?.RequestData == null)
@@ -248,7 +248,7 @@ public class LogLock : IDisposable
             dbInsert.Values("IsDeleted", 0);
             dbInsert.Values("IsActive", 1);
             dbInsert.Values("UserId", requestInfo.User);
-            dbInsert.Values("IP", ip == "::1" ? "localhost" : ip);
+            dbInsert.Values("IP", requestInfo.IP);
             dbInsert.Values("Path", requestInfo.API);
             dbInsert.Values("Method", requestInfo.RequestMethod);
             dbInsert.Values("RequestData", requestInfo.RequestData + requestInfo.Filter);
