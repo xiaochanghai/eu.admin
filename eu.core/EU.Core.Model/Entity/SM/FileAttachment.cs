@@ -66,4 +66,10 @@ public class FileAttachment : BasePoco
     /// </summary>
     [Display(Name = "ImageType"), Description("文件类型"), MaxLength(50, ErrorMessage = "ImageType 不能超过 50 个字符"), SugarColumn(IsNullable = true)]
     public string ImageType { get; set; }
+
+    /// <summary>
+    /// OSS地址
+    /// </summary>
+    [Display(Name = "OSSUrl"), Description("OSS地址"), SugarColumn(IsNullable = true, Length = 512)]
+    public string OSSUrl { get; set; }
 }
