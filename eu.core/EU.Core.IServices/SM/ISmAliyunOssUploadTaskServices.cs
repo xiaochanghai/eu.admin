@@ -28,4 +28,14 @@ public interface ISmAliyunOssUploadTaskServices : IBaseServices<SmAliyunOssUploa
     /// <summary>上传指定任务并回写来源字段。成功任务重复调用直接返回已有地址。</summary>
     /// <remarks>旧版 OSS SDK 不支持取消正在进行的上传；取消在上传前及上传完成保存结果后检查。</remarks>
     Task<string> UploadAsync(Guid taskId, CancellationToken cancellationToken = default);
+
+
+    /// <summary>
+    /// 
+    /// </summary>
+    /// <param name="bucket"></param>
+    /// <param name="objectKey"></param>
+    /// <param name="path"></param>
+    /// <returns></returns>
+    Task UploadAsync(string bucket, string objectKey, string path);
 }

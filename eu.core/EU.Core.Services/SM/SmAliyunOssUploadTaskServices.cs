@@ -28,8 +28,7 @@ namespace EU.Core.Services;
 public class SmAliyunOssUploadTaskServices : BaseServices<SmAliyunOssUploadTask, SmAliyunOssUploadTaskDto, InsertSmAliyunOssUploadTaskInput, EditSmAliyunOssUploadTaskInput>, ISmAliyunOssUploadTaskServices
 {
 
-    public SmAliyunOssUploadTaskServices(IBaseRepository<SmAliyunOssUploadTask> dal
-          )
+    public SmAliyunOssUploadTaskServices(IBaseRepository<SmAliyunOssUploadTask> dal)
     {
         BaseDal = dal;
     }
