@@ -18,7 +18,7 @@ using Aliyun.OSS;
 using Aliyun.OSS.Common;
 using Microsoft.AspNetCore.DataProtection;
 using System.Net;
-using System.Net.Http.Headers;
+using EU.Core.Common.Https;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -40,18 +40,16 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
 
     private readonly IBaseRepository<SmModules> _dal;
     private readonly IDataProtectionProvider _protection;
-    private readonly IHttpClientFactory _ossHttp;
 
     /// <summary>
     /// 构造函数
     /// </summary>
     /// <param name="dal">数据访问层仓储</param>
-    public CommonServices(IBaseRepository<SmModules> dal, IDataProtectionProvider protection, IHttpClientFactory ossHttp = null)
+    public CommonServices(IBaseRepository<SmModules> dal, IDataProtectionProvider protection)
     {
         _dal = dal;
         BaseDal = dal;
         _protection = protection;
-        _ossHttp = ossHttp;
     }
 
     #region 自定义列模块数据返回
@@ -1013,11 +1011,17 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         client.SetRegion(OssSetting("Region"));
 
         var signed = client.GeneratePresignedUri(OssSetting("BucketName"), key, DateTime.UtcNow.AddMinutes(1), SignHttpMethod.Get);
-        using var request = new HttpRequestMessage(HttpMethod.Get, signed);
-        request.Headers.Range = new RangeHeaderValue(0, Math.Min(size, 32) - 1);
+        var prefix = await ReadVerifiedOssPrefixAsync(signed, extension, size, cancellationToken);
 
-        using var response = await _ossHttp.CreateClient("OssVerification")
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (OssContentType(extension) != "application/octet-stream" && !MatchesOssHeader(extension, prefix))
+            throw new InvalidOperationException("文件内容与扩展名不匹配。");
+    }
+
+    /// <summary>请求 OSS 文件头，校验响应元数据后读取最多 32 字节；取消令牌包含调用方的整体超时。</summary>
+    private async Task<byte[]> ReadVerifiedOssPrefixAsync(Uri signedUrl, string extension, long size, CancellationToken cancellationToken)
+    {
+        var request = new RequestUtility();
+        using var response = await request.GetRangeAsync(signedUrl, 0, Math.Min(size, 32) - 1, cancellationToken);
         await ThrowOssVerificationErrorAsync(response, cancellationToken);
         ValidateOssObjectResponse(response, extension, size);
 
@@ -1025,8 +1029,7 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         var prefix = new byte[Math.Min(size, 32)];
         await stream.ReadExactlyAsync(prefix, cancellationToken);
 
-        if (OssContentType(extension) != "application/octet-stream" && !MatchesOssHeader(extension, prefix))
-            throw new InvalidOperationException("文件内容与扩展名不匹配。");
+        return prefix;
     }
 
     public static string GetOssVerificationEndpoint(string outEndpoint)
