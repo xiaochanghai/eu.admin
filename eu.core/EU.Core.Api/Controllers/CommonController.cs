@@ -193,8 +193,8 @@ public class CommonController : Controller
     /// <param name="input"></param> 
     /// <returns></returns>
     [HttpPost("AliyunOSSCreateGrant")]
-    public ServiceResult<OssUploadGrant> CreateGrant([FromBody] OssUploadSignInput input)
-        => ServiceResult<OssUploadGrant>.OprateSuccess(_service.CreateGrant(input));
+    public async Task<ServiceResult<OssUploadGrant>> CreateGrant([FromBody] OssUploadSignInput input)
+        => ServiceResult<OssUploadGrant>.OprateSuccess(await _service.CreateGrant(input));
 
     /// <summary>确认 OSS 上传并返回附件 ID。</summary>
     [HttpPost("AliyunOSSComplete")]
@@ -323,7 +323,7 @@ public class CommonController : Controller
     }
     #endregion
 
-     
+
 
 
     #region 测试

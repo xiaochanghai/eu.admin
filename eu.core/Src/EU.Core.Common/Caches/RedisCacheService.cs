@@ -397,6 +397,20 @@ public class RedisCacheService : IDisposable
     /// <returns>缓存值</returns>
     public string Get(string key) => _cache.StringGet(_redisKeyPrefix + key).ToString();
 
+    /// <summary>异步读取原始字符串；键不存在时返回 null。</summary>
+    public async Task<string> GetStringAsync(string key)
+    {
+        var value = await _cache.StringGetAsync(_redisKeyPrefix + key);
+        return value.IsNull ? null : value.ToString();
+    }
+
+    /// <summary>仅当键不存在时写入字符串，并原子设置有效期。</summary>
+    public Task<bool> AddIfAbsentAsync(string key, string value, TimeSpan expiresIn)
+    {
+        if (expiresIn <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(expiresIn));
+        return _cache.StringSetAsync(_redisKeyPrefix + key, value, expiresIn, When.NotExists);
+    }
+
     /// <summary>
     /// 异步获取缓存并反序列化为指定类型
     /// </summary>

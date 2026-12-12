@@ -16,9 +16,8 @@
 */
 using Aliyun.OSS;
 using Aliyun.OSS.Common;
-using Microsoft.AspNetCore.DataProtection;
-using System.Net;
 using EU.Core.Common.Https;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -39,17 +38,24 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
     #endregion
 
     private readonly IBaseRepository<SmModules> _dal;
-    private readonly IDataProtectionProvider _protection;
+    private static RedisCacheService _redisInstance;
+    private static RedisCacheService Redis => _redisInstance ??= RedisCacheService.Create(0);
+    private const string OssTicketPrefix = ":oss:upload-ticket:v1:";
+    private sealed record CachedOssTicket(OssFileUploadReceipt Receipt, Guid? CompanyId, Guid? GroupId)
+    {
+        public bool IsValidFor(Guid user, Guid? companyId, Guid? groupId, string bucket, DateTimeOffset now) =>
+            Receipt != null && Receipt.Id != Guid.Empty && Receipt.User == user && CompanyId == companyId
+            && GroupId == groupId && Receipt.Bucket == bucket && Receipt.Expires > now;
+    }
 
     /// <summary>
     /// 构造函数
     /// </summary>
     /// <param name="dal">数据访问层仓储</param>
-    public CommonServices(IBaseRepository<SmModules> dal, IDataProtectionProvider protection)
+    public CommonServices(IBaseRepository<SmModules> dal)
     {
         _dal = dal;
         BaseDal = dal;
-        _protection = protection;
     }
 
     #region 自定义列模块数据返回
@@ -817,7 +823,7 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         return path.TrimEnd('/');
     }
 
-    public OssUploadGrant CreateGrant(OssUploadSignInput input)
+    public async Task<OssUploadGrant> CreateGrant(OssUploadSignInput input)
     {
 
         var owner = OssOwner();
@@ -834,14 +840,20 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
         var key = path + "/" + receipt.Id.ToString("N") + extension;
 
         var contentType = OssContentType(extension);
-        return new OssUploadGrant
+        var ticket = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var grant = new OssUploadGrant
         {
             FileId = receipt.Id,
             ObjectKey = key,
             UploadUrl = $"https://{bucket}.oss-{region}.aliyuncs.com",
             Fields = BuildFields(bucket, region, AppSettings.app(["AliyunOss", "AccessKeyId"]), AppSettings.app(["AliyunOss", "AccessKeySecret"]), key, contentType, input.Size, now),
-            Ticket = _protection.CreateProtector("OssDirectUpload.v1").Protect(JsonSerializer.Serialize(receipt))
+            Ticket = ticket
         };
+        var cached = new CachedOssTicket(receipt, App.User.CompanyId, App.User.GroupId);
+        if (!await Redis.AddIfAbsentAsync(OssTicketPrefix + ticket,
+            JsonSerializer.Serialize(cached), receipt.Expires - DateTimeOffset.UtcNow))
+            throw new InvalidOperationException("无法创建上传回执，请重试。");
+        return grant;
     }
 
     public static Dictionary<string, string> BuildFields(string bucket, string region, string accessId, string secret,
@@ -917,23 +929,27 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
 
 
 
-    public OssFileUploadReceipt ReadOssTicket(string ticket)
+    public async Task<OssFileUploadReceipt> ReadOssTicket(string ticket)
     {
         var owner = OssOwner();
-        if (string.IsNullOrEmpty(ticket) || ticket.Length > 8192)
+        if (string.IsNullOrEmpty(ticket) || !Regex.IsMatch(ticket, @"\A[A-F0-9]{64}\z"))
             throw new ArgumentException("上传回执无效。");
 
-        OssFileUploadReceipt receipt;
+        CachedOssTicket cached;
+        var value = await Redis.GetStringAsync(OssTicketPrefix + ticket);
+        if (string.IsNullOrEmpty(value))
+            throw new ArgumentException("上传回执无效或已失效，请重新获取上传签名。");
         try
         {
-            receipt = JsonSerializer.Deserialize<OssFileUploadReceipt>(_protection.CreateProtector("OssDirectUpload.v1").Unprotect(ticket));
+            cached = JsonSerializer.Deserialize<CachedOssTicket>(value);
         }
-        catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException)
+        catch (JsonException)
         {
             throw new ArgumentException("上传回执无效或已失效。");
         }
-        if (receipt == null || receipt.User != owner || receipt.Expires <= DateTimeOffset.UtcNow
-            || receipt.Bucket != OssSetting("BucketName"))
+        var receipt = cached?.Receipt;
+        if (cached == null || !cached.IsValidFor(owner, App.User.CompanyId, App.User.GroupId,
+            OssSetting("BucketName"), DateTimeOffset.UtcNow))
             throw new UnauthorizedAccessException("上传回执已过期或不属于当前用户。");
 
         var extension = ValidateOssUploadInput(new OssUploadSignInput { FileName = receipt.FileName, Size = receipt.Size, ObjectPath = receipt.ObjectPath });
@@ -944,7 +960,7 @@ public partial class CommonServices : BaseServices<SmModules, SmModulesDto, Inse
 
     public async Task<Guid> CompleteAsync(string ticket, CancellationToken cancellationToken)
     {
-        var receipt = ReadOssTicket(ticket);
+        var receipt = await ReadOssTicket(ticket);
         var prefix = ValidatePath(receipt.ObjectPath) + "/";
 
         var name = receipt.Id.ToString("N") + receipt.Extension;
